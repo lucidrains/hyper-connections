@@ -209,6 +209,49 @@ def test_mhc_dtype_restoration():
 
     assert residual.dtype == torch.half
 
+@param('variant', ('mhc', 'mhcv2'))
+@param('num_fracs', (1, 2))
+@param('num_input_views', (1, 2, 3))
+def test_mhc_multiple_input_views(variant, num_fracs, num_input_views):
+    if variant == 'mhc':
+        from hyper_connections.manifold_constrained_hyper_connections import get_init_and_expand_reduce_stream_functions
+    else:
+        from hyper_connections.mHCv2 import get_init_and_expand_reduce_stream_functions
+
+    class MultiViewBranch(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(8, 8)
+
+        def forward(self, x):
+            if num_input_views > 1:
+                assert x.shape == (num_input_views, 2, 3, 8)
+                x = x.mean(dim = 0)
+            return self.linear(x)
+
+    torch.manual_seed(17)
+    init_hyper_conn, expand_stream, reduce_stream = get_init_and_expand_reduce_stream_functions(
+        2, dim = 8, num_fracs = num_fracs, num_input_views = num_input_views
+    )
+    hyper_conn = init_hyper_conn(branch = MultiViewBranch(), layer_index = 0)
+
+    with torch.no_grad():
+        hyper_conn.dynamic_alpha_fn.normal_(std = 0.5)
+        hyper_conn.pre_branch_scale.fill_(0.37)
+        hyper_conn.residual_scale.fill_(-0.21)
+
+    residual = torch.randn(2, 3, 8, requires_grad = True)
+    expanded = expand_stream(residual)
+    expanded = expanded + 0.2 * torch.randn_like(expanded)
+    output = reduce_stream(hyper_conn(expanded))
+
+    assert output.shape == residual.shape
+    assert torch.isfinite(output).all()
+    output.square().mean().backward()
+    for tensor in (residual, hyper_conn.branch.linear.weight, hyper_conn.pre_branch_scale, hyper_conn.residual_scale):
+        assert tensor.grad is not None
+        assert torch.isfinite(tensor.grad).all()
+
 @param('num_dynamic_alpha_proposals', (1, 2))
 def test_mhc_vit(
     num_dynamic_alpha_proposals
